@@ -1,122 +1,463 @@
-const { createServer } = require("http");
-const { parse } = require("url");
+const fs = require("fs");
+const http = require("http");
+const os = require("os");
+const path = require("path");
+const { spawn } = require("child_process");
 const next = require("next");
 const { Server } = require("socket.io");
-const { spawn } = require("child_process");
 
 const dev = process.env.NODE_ENV !== "production";
-const app = next({ dev });
+const hostname = process.env.HOSTNAME || "localhost";
+const port = Number(process.env.PORT || 3000);
+
+const app = next({ dev, hostname, port });
 const handle = app.getRequestHandler();
 
-const activeProcesses = {};
-const activeTimers = {}; // Menyimpan timer timeout per room
+// roomId -> Map(socketId -> { socketId, username, role })
+const rooms = new Map();
+// roomId -> ChildProcess
+const activeProcesses = new Map();
+// roomId -> timestamp of last run
+const lastRunTimestamps = new Map();
+
+const SUPPORTED_LANGUAGES = [
+  "python",
+  "javascript",
+  "c",
+  "cpp",
+  "java",
+  "csharp",
+  "go",
+  "php",
+];
+
+const MAX_CODE_BYTES = 20000;
+const RUN_COOLDOWN_MS = 1500;
+const EXECUTION_TIMEOUT_MS = 25000;
+
+function getRoomMembers(roomId) {
+  const roomMap = rooms.get(roomId);
+  if (!roomMap) return [];
+  return Array.from(roomMap.values());
+}
+
+function broadcastRoomMembers(io, roomId) {
+  io.to(roomId).emit("room-members", getRoomMembers(roomId));
+}
+
+function killRoomProcess(roomId) {
+  const existing = activeProcesses.get(roomId);
+  if (existing) {
+    try {
+      existing.kill("SIGKILL");
+    } catch {
+      // Ignore if process already exited
+    }
+    activeProcesses.delete(roomId);
+  }
+}
+
+function getSandboxConfig(language, tempDir, code) {
+  switch (language) {
+    case "javascript": {
+      fs.writeFileSync(path.join(tempDir, "main.js"), code, "utf8");
+      return {
+        label: "JavaScript (Node.js 20)",
+        image: "node:20-slim",
+        memory: "192m",
+        tmpfsSize: "32m",
+        cmd: ["node", "main.js"],
+      };
+    }
+    case "c": {
+      fs.writeFileSync(path.join(tempDir, "main.c"), code, "utf8");
+      return {
+        label: "C (GCC 13)",
+        image: "gcc:13",
+        memory: "256m",
+        tmpfsSize: "64m",
+        cmd: ["sh", "-c", "gcc -O2 main.c -o /tmp/a.out && /tmp/a.out"],
+      };
+    }
+    case "cpp": {
+      fs.writeFileSync(path.join(tempDir, "main.cpp"), code, "utf8");
+      return {
+        label: "C++ (GCC 13)",
+        image: "gcc:13",
+        memory: "256m",
+        tmpfsSize: "64m",
+        cmd: ["sh", "-c", "g++ -O2 -std=c++17 main.cpp -o /tmp/a.out && /tmp/a.out"],
+      };
+    }
+    case "java": {
+      fs.writeFileSync(path.join(tempDir, "Main.java"), code, "utf8");
+      return {
+        label: "Java (Temurin 21)",
+        image: "eclipse-temurin:21-jdk",
+        memory: "384m",
+        tmpfsSize: "64m",
+        cmd: ["sh", "-c", "javac Main.java -d /tmp && java -cp /tmp Main"],
+      };
+    }
+    case "csharp": {
+      fs.writeFileSync(path.join(tempDir, "Program.cs"), code, "utf8");
+      return {
+        label: "C# (.NET 8)",
+        image: "mcr.microsoft.com/dotnet/sdk:8.0",
+        memory: "512m",
+        tmpfsSize: "128m",
+        cmd: [
+          "sh",
+          "-c",
+          "dotnet new console -n app --no-restore -o /tmp/app >/dev/null 2>&1 && cp Program.cs /tmp/app/Program.cs && dotnet run --project /tmp/app --no-restore",
+        ],
+      };
+    }
+    case "go": {
+      fs.writeFileSync(path.join(tempDir, "main.go"), code, "utf8");
+      return {
+        label: "Go (1.22)",
+        image: "golang:1.22-alpine",
+        memory: "384m",
+        tmpfsSize: "128m",
+        cmd: [
+          "sh",
+          "-c",
+          "GOMAXPROCS=2 GOCACHE=/tmp/gocache go build -p 2 -o /tmp/main main.go && /tmp/main",
+        ],
+      };
+    }
+    case "php": {
+      fs.writeFileSync(path.join(tempDir, "main.php"), code, "utf8");
+      return {
+        label: "PHP (8.3 CLI)",
+        image: "php:8.3-cli",
+        memory: "192m",
+        tmpfsSize: "32m",
+        cmd: ["php", "-f", "main.php"],
+      };
+    }
+    case "python":
+    default: {
+      fs.writeFileSync(path.join(tempDir, "main.py"), code, "utf8");
+      return {
+        label: "Python 3.12",
+        image: "python:3.12-slim",
+        memory: "192m",
+        tmpfsSize: "32m",
+        cmd: ["python", "-u", "main.py"],
+      };
+    }
+  }
+}
 
 app.prepare().then(() => {
-  const server = createServer((req, res) => {
-    const parsedUrl = parse(req.url, true);
-    handle(req, res, parsedUrl);
+  const httpServer = http.createServer((req, res) => {
+    handle(req, res);
   });
 
-  const io = new Server(server);
+  const io = new Server(httpServer, {
+    cors: {
+      origin: "*",
+      methods: ["GET", "POST"],
+    },
+  });
 
   io.on("connection", (socket) => {
-    console.log("A user connected:", socket.id);
+    console.log(`A user connected: ${socket.id}`);
 
-    socket.on("join-room", (roomId) => {
+    let currentRoomId = null;
+
+    socket.on("join-room", (payload) => {
+      const roomId =
+        typeof payload === "string"
+          ? payload.trim()
+          : typeof payload?.roomId === "string"
+          ? payload.roomId.trim()
+          : "";
+
+      if (!roomId) return;
+
+      if (currentRoomId && currentRoomId !== roomId) {
+        socket.leave(currentRoomId);
+        const prevRoom = rooms.get(currentRoomId);
+        if (prevRoom) {
+          prevRoom.delete(socket.id);
+          if (prevRoom.size === 0) {
+            rooms.delete(currentRoomId);
+          } else {
+            broadcastRoomMembers(io, currentRoomId);
+          }
+        }
+      }
+
+      currentRoomId = roomId;
       socket.join(roomId);
-      console.log(`User ${socket.id} joined room: ${roomId}`);
+
+      if (!rooms.has(roomId)) {
+        rooms.set(roomId, new Map());
+      }
+      const roomMap = rooms.get(roomId);
+
+      const requestedName =
+        typeof payload === "object"
+          ? (payload?.username || payload?.name || "").toString().trim()
+          : "";
+      const resolvedUsername =
+        requestedName || `User_${socket.id.slice(0, 4).toLowerCase()}`;
+
+      const hasOwner = Array.from(roomMap.values()).some(
+        (u) => u.role === "owner"
+      );
+      const assignedRole = !hasOwner ? "owner" : "editor";
+
+      const memberInfo = {
+        socketId: socket.id,
+        username: resolvedUsername,
+        role: assignedRole,
+      };
+      roomMap.set(socket.id, memberInfo);
+
+      socket.emit("role-assigned", {
+        username: resolvedUsername,
+        role: assignedRole,
+      });
+      broadcastRoomMembers(io, roomId);
+
+      socket.to(roomId).emit("yjs-sync-request");
+
+      console.log(
+        `User ${socket.id} (${resolvedUsername} as ${assignedRole}) joined room: ${roomId}`
+      );
     });
 
-    socket.on("run-code", ({ roomId, code }) => {
-      // Hentikan proses lama jika masih berjalan
-      if (activeProcesses[roomId]) {
-        activeProcesses[roomId].kill();
-        delete activeProcesses[roomId];
+    socket.on("change-role", ({ roomId, targetSocketId, newRole }) => {
+      if (!roomId || !targetSocketId) return;
+      if (!["owner", "editor", "viewer"].includes(newRole)) return;
+
+      const roomMap = rooms.get(roomId);
+      if (!roomMap) return;
+
+      const requester = roomMap.get(socket.id);
+      if (!requester || requester.role !== "owner") return;
+
+      const target = roomMap.get(targetSocketId);
+      if (!target) return;
+
+      target.role = newRole;
+      roomMap.set(targetSocketId, target);
+
+      io.to(targetSocketId).emit("role-assigned", {
+        username: target.username,
+        role: newRole,
+      });
+      broadcastRoomMembers(io, roomId);
+    });
+
+    socket.on("language-change", ({ roomId, language }) => {
+      if (!roomId || !SUPPORTED_LANGUAGES.includes(language)) return;
+      const roomMap = rooms.get(roomId);
+      const sender = roomMap?.get(socket.id);
+      if (sender && sender.role === "viewer") return;
+
+      socket.to(roomId).emit("language-change", { language });
+    });
+
+    socket.on("yjs-sync-request", ({ roomId } = {}) => {
+      const targetRoom = roomId || currentRoomId;
+      if (!targetRoom) return;
+      socket.to(targetRoom).emit("yjs-sync-request");
+    });
+
+    socket.on("yjs-update", ({ roomId, update }) => {
+      const targetRoom = roomId || currentRoomId;
+      if (!targetRoom || !Array.isArray(update)) return;
+      socket.to(targetRoom).emit("yjs-update", update);
+    });
+
+    socket.on("yjs-awareness", ({ roomId, update }) => {
+      const targetRoom = roomId || currentRoomId;
+      if (!targetRoom || !Array.isArray(update)) return;
+      socket.to(targetRoom).emit("yjs-awareness", update);
+    });
+
+    socket.on("run-code", ({ roomId, code, language = "python" }) => {
+      if (!roomId || typeof code !== "string") return;
+
+      const roomMap = rooms.get(roomId);
+      const sender = roomMap?.get(socket.id);
+      if (sender && sender.role === "viewer") {
+        socket.emit(
+          "terminal-output",
+          "\n[Permission Denied: Viewers cannot run code]\n"
+        );
+        return;
       }
-      // Hentikan timer lama jika ada
-      if (activeTimers[roomId]) {
-        clearTimeout(activeTimers[roomId]);
-        delete activeTimers[roomId];
+
+      if (Buffer.byteLength(code, "utf8") > MAX_CODE_BYTES) {
+        socket.emit(
+          "terminal-output",
+          "\n[Error: Code exceeds 20 KB limit]\n"
+        );
+        return;
       }
+
+      const now = Date.now();
+      const lastRun = lastRunTimestamps.get(roomId) || 0;
+      if (now - lastRun < RUN_COOLDOWN_MS) {
+        socket.emit(
+          "terminal-output",
+          "\n[Rate Limit: Please wait a moment before running again]\n"
+        );
+        return;
+      }
+      lastRunTimestamps.set(roomId, now);
+
+      killRoomProcess(roomId);
+
+      const safeRoomId = String(roomId).replace(/[^a-zA-Z0-9_-]/g, "");
+      const tempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), `cran-sandbox-${safeRoomId || "room"}-`)
+      );
+
+      const sandbox = getSandboxConfig(language, tempDir, code);
 
       io.to(roomId).emit("terminal-clear");
-      io.to(roomId).emit("terminal-output", "Running Python code...\n\n");
+      io.to(roomId).emit(
+        "terminal-output",
+        `Running ${sandbox.label} inside Docker sandbox...\n`
+      );
 
-      try {
-        const pythonProcess = spawn("python", ["-c", code]);
-        activeProcesses[roomId] = pythonProcess;
+      const dockerArgs = [
+        "run",
+        "--rm",
+        "-i",
+        "--read-only",
+        "--tmpfs",
+        `/tmp:rw,exec,nosuid,size=${sandbox.tmpfsSize}`,
+        "--network",
+        "none",
+        "--memory",
+        sandbox.memory,
+        "--cpus",
+        "1",
+        "--pids-limit",
+        "256",
+        "-v",
+        `${tempDir}:/sandbox:rw`,
+        "-w",
+        "/sandbox",
+        sandbox.image,
+        ...sandbox.cmd,
+      ];
 
-        // FITUR TIMEOUT 10 DETIK
-        activeTimers[roomId] = setTimeout(() => {
-          if (activeProcesses[roomId]) {
-            activeProcesses[roomId].kill();
-            delete activeProcesses[roomId];
-            delete activeTimers[roomId];
-            io.to(roomId).emit(
-              "terminal-output",
-              "\n[Error: Execution stopped. Program exceeded the 10-second time limit (Infinite Loop?)]\n"
-            );
-          }
-        }, 10000); // 10000 milidetik = 10 detik
+      const child = spawn("docker", dockerArgs, {
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      activeProcesses.set(roomId, child);
 
-        pythonProcess.stdout.on("data", (data) => {
-          io.to(roomId).emit("terminal-output", data.toString());
-        });
+      let isTimedOut = false;
+      let isCleanedUp = false;
 
-        pythonProcess.stderr.on("data", (data) => {
-          io.to(roomId).emit("terminal-output", `Error: ${data.toString()}`);
-        });
-
-        pythonProcess.on("close", (code) => {
-          // Bersihkan timer jika program selesai sebelum 10 detik
-          if (activeTimers[roomId]) {
-            clearTimeout(activeTimers[roomId]);
-            delete activeTimers[roomId];
-          }
-
+      const timeoutId = setTimeout(() => {
+        if (activeProcesses.get(roomId) === child) {
+          isTimedOut = true;
           io.to(roomId).emit(
             "terminal-output",
-            `\n[Process finished with exit code ${code}]\n`
+            `\n[Error: Execution timed out after ${Math.round(
+              EXECUTION_TIMEOUT_MS / 1000
+            )}s]\n`
           );
-          delete activeProcesses[roomId];
-        });
-      } catch (err) {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Ignore if already stopped
+          }
+        }
+      }, EXECUTION_TIMEOUT_MS);
+
+      const cleanup = () => {
+        if (isCleanedUp) return;
+        isCleanedUp = true;
+        clearTimeout(timeoutId);
+        if (activeProcesses.get(roomId) === child) {
+          activeProcesses.delete(roomId);
+        }
+        fs.rm(tempDir, { recursive: true, force: true }, () => {});
+      };
+
+      child.stdout.on("data", (chunk) => {
+        io.to(roomId).emit("terminal-output", chunk.toString());
+      });
+
+      child.stderr.on("data", (chunk) => {
+        io.to(roomId).emit("terminal-output", chunk.toString());
+      });
+
+      child.on("close", (exitCode) => {
+        cleanup();
+        if (!isTimedOut) {
+          io.to(roomId).emit(
+            "terminal-output",
+            `\n[Process finished with exit code ${exitCode ?? 0}]\n`
+          );
+        }
+      });
+
+      child.on("error", (err) => {
+        cleanup();
         io.to(roomId).emit(
           "terminal-output",
-          `\nFailed to start process: ${err.message}\n`
+          `\n[Docker Error: ${err.message}]\n`
         );
-      }
+      });
     });
 
     socket.on("stop-code", (roomId) => {
-      if (activeProcesses[roomId]) {
-        activeProcesses[roomId].kill();
-        delete activeProcesses[roomId];
-      }
-      if (activeTimers[roomId]) {
-        clearTimeout(activeTimers[roomId]);
-        delete activeTimers[roomId];
-      }
-      io.to(roomId).emit("terminal-output", "\n[Process stopped by user]\n");
+      if (!roomId) return;
+      killRoomProcess(roomId);
+      io.to(roomId).emit("terminal-output", "\n[Process stopped]\n");
     });
 
     socket.on("terminal-input", ({ roomId, input }) => {
-      const pythonProcess = activeProcesses[roomId];
-      if (pythonProcess && pythonProcess.stdin) {
-        io.to(roomId).emit("terminal-output", `${input}\n`);
-        pythonProcess.stdin.write(input + "\n");
+      if (!roomId || typeof input !== "string") return;
+      const child = activeProcesses.get(roomId);
+      if (child && child.stdin && !child.stdin.destroyed) {
+        child.stdin.write(`${input}\n`);
       }
     });
 
     socket.on("disconnect", () => {
-      console.log("User disconnected:", socket.id);
+      console.log(`User disconnected: ${socket.id}`);
+      if (!currentRoomId) return;
+
+      const roomMap = rooms.get(currentRoomId);
+      if (!roomMap) return;
+
+      const leavingUser = roomMap.get(socket.id);
+      roomMap.delete(socket.id);
+
+      if (roomMap.size === 0) {
+        rooms.delete(currentRoomId);
+        killRoomProcess(currentRoomId);
+      } else {
+        if (leavingUser?.role === "owner") {
+          const nextUser = roomMap.values().next().value;
+          if (nextUser) {
+            nextUser.role = "owner";
+            roomMap.set(nextUser.socketId, nextUser);
+            io.to(nextUser.socketId).emit("role-assigned", {
+              username: nextUser.username,
+              role: "owner",
+            });
+          }
+        }
+        broadcastRoomMembers(io, currentRoomId);
+      }
     });
   });
 
-  const PORT = process.env.PORT || 3000;
-  server.listen(PORT, (err) => {
-    if (err) throw err;
-    let localUrl = `http://localhost:${PORT}`;
-    console.log(`> Ready on ${localUrl}`);
+  httpServer.listen(port, () => {
+    console.log(`> Ready on http://${hostname}:${port}`);
   });
 });
