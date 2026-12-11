@@ -211,12 +211,14 @@ function RoomWorkspace() {
   const applyLanguageSelection = useCallback(
     (nextLang: Language, emitEvent: boolean) => {
       setLanguage(nextLang);
-      triggerTemplateApply(TEMPLATES[nextLang].code);
-      if (emitEvent && socketRef.current?.connected) {
-        socketRef.current.emit("language-change", {
-          roomId,
-          language: nextLang,
-        });
+      if (emitEvent) {
+        triggerTemplateApply(TEMPLATES[nextLang].code);
+        if (socketRef.current?.connected) {
+          socketRef.current.emit("language-change", {
+            roomId,
+            language: nextLang,
+          });
+        }
       }
     },
     [roomId, triggerTemplateApply]
@@ -307,7 +309,7 @@ function RoomWorkspace() {
 
     socket.on("language-change", (payload: { language: Language }) => {
       if (payload?.language && TEMPLATES[payload.language]) {
-        applyLanguageSelection(payload.language, false);
+        setLanguage(payload.language);
       }
     });
 
