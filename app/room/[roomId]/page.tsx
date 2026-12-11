@@ -208,10 +208,16 @@ function RoomWorkspace() {
   }, []);
 
   const applyLanguageSelection = useCallback(
-    (nextLang: Language, emitEvent: boolean) => {
+    (
+      nextLang: Language,
+      emitEvent: boolean,
+      replaceTemplate = false
+    ) => {
       setLanguage(nextLang);
-      if (emitEvent) {
+      if (replaceTemplate) {
         triggerTemplateApply(TEMPLATES[nextLang].code);
+      }
+      if (emitEvent) {
         if (socketRef.current?.connected) {
           socketRef.current.emit("language-change", {
             roomId,
@@ -225,7 +231,7 @@ function RoomWorkspace() {
 
   const handleLanguageChange = (nextLang: Language) => {
     if (role === "viewer") return;
-    applyLanguageSelection(nextLang, true);
+    applyLanguageSelection(nextLang, true, true);
   };
 
   useEffect(() => {
@@ -305,12 +311,6 @@ function RoomWorkspace() {
   const handleSocketReady = (socket: Socket | null) => {
     socketRef.current = socket;
     if (!socket) return;
-
-    socket.on("language-change", (payload: { language: Language }) => {
-      if (payload?.language && TEMPLATES[payload.language]) {
-        setLanguage(payload.language);
-      }
-    });
 
     socket.on("terminal-clear", () => {
       setIsRunning(true);
@@ -718,7 +718,9 @@ function RoomWorkspace() {
             syntaxTheme={syntaxTheme}
             onChange={setCode}
             onRoleChange={setRole}
-            onLanguageSync={(nextLang) => applyLanguageSelection(nextLang, false)}
+            onLanguageSync={(nextLang) =>
+              applyLanguageSelection(nextLang, false, true)
+            }
             onSocketReady={handleSocketReady}
             onGetCodeReady={(fn) => {
               getEditorCodeRef.current = fn;
@@ -745,7 +747,7 @@ function RoomWorkspace() {
         >
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
-              <h2 className="text-sm font-semibold">Output</h2>
+              <h2 className="text-sm font-semibold">OUTPUT</h2>
               <span
                 className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
                   isRunning
