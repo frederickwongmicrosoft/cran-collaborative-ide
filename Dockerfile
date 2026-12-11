@@ -24,7 +24,7 @@ ENV EXECUTION_MODE=direct
 WORKDIR /app
 
 COPY package*.json ./
-RUN npm ci
+RUN npm install --legacy-peer-deps
 
 COPY . .
 RUN npm run build
