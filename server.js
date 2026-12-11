@@ -412,9 +412,13 @@ app.prepare().then(() => {
 
       child.on("error", (err) => {
         cleanup();
+        const errorMessage =
+          err.code === "ENOENT"
+            ? "Docker CLI was not found. Install and start Docker Desktop, then restart the app."
+            : err.message;
         io.to(roomId).emit(
           "terminal-output",
-          `\n[Docker Error: ${err.message}]\n`
+          `\n[Docker Error: ${errorMessage}]\n`
         );
       });
     });

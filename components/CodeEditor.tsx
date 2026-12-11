@@ -131,6 +131,7 @@ export default function CodeEditor({
   const readOnlyCompartmentRef = useRef(new Compartment());
   const themeCompartmentRef = useRef(new Compartment());
   const languageCompartmentRef = useRef(new Compartment());
+  const appliedResetNonceRef = useRef(0);
 
   const [members, setMembers] = useState<Member[]>([]);
   const [mySocketId, setMySocketId] = useState<string>("");
@@ -164,6 +165,8 @@ export default function CodeEditor({
     const ydoc = ydocRef.current;
     const ytext = ytextRef.current;
     if (!ydoc || !ytext) return;
+    if (appliedResetNonceRef.current === resetNonce) return;
+    appliedResetNonceRef.current = resetNonce;
 
     ydoc.transact(() => {
       if (ytext.length > 0) {
