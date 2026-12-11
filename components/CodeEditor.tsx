@@ -198,9 +198,7 @@ export default function CodeEditor({
     const undoManager = new Y.UndoManager(ytext);
     const awareness = new awarenessProtocol.Awareness(ydoc);
 
-    onGetCodeReady?.(() => () =>
-      viewRef.current?.state.doc.toString() ?? ytext.toString()
-    );
+    onGetCodeReady?.(() => viewRef.current?.state.doc.toString() ?? ytext.toString());
 
     const color =
       CURSOR_COLORS[Math.floor(Math.random() * CURSOR_COLORS.length)];
