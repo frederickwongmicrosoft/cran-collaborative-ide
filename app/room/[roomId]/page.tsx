@@ -123,17 +123,16 @@ function RoomWorkspace() {
   const [isLoaded, setIsLoaded] = useState<boolean>(false);
   const [username, setUsername] = useState<string | undefined>(undefined);
 
-  const [role, setRole] = useState<Role>("editor");
+  const [role, setRole] = useState<Role>("viewer");
   const [saveStatus, setSaveStatus] = useState<string>("Saved to Supabase");
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [copied, setCopied] = useState<boolean>(false);
 
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [terminalOutput, setTerminalOutput] = useState<string>(
-    "Shared terminal ready. Click 'Run' to execute your code.\n"
+    "Output ready. Click 'Run' to execute your code.\n"
   );
   const [inlineInput, setInlineInput] = useState<string>("");
-  const [terminalInput, setTerminalInput] = useState<string>("");
 
   const [isJoinModalOpen, setIsJoinModalOpen] = useState<boolean>(false);
   const [targetRoomCode, setTargetRoomCode] = useState<string>("");
@@ -367,13 +366,6 @@ function RoomWorkspace() {
       input: value,
     });
     setTerminalOutput((prev) => `${prev}${value}\n`);
-  };
-
-  const handleSendInput = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!terminalInput.trim()) return;
-    dispatchStdinLine(terminalInput);
-    setTerminalInput("");
   };
 
   const handleInlineKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -753,7 +745,7 @@ function RoomWorkspace() {
         >
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
-              <h2 className="text-sm font-semibold">Shared Terminal</h2>
+              <h2 className="text-sm font-semibold">Output</h2>
               <span
                 className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
                   isRunning
@@ -802,11 +794,13 @@ function RoomWorkspace() {
               <input
                 type="text"
                 value={inlineInput}
-                disabled={!isRunning}
+                disabled={!isRunning || role === "viewer"}
                 onChange={(e) => setInlineInput(e.target.value)}
                 onKeyDown={handleInlineKeyDown}
                 placeholder={
-                  isRunning
+                  role === "viewer"
+                    ? "Owner approval is required for terminal input..."
+                    : isRunning
                     ? "Click here, type input directly, and press Enter..."
                     : "Run a program to type input directly here..."
                 }
@@ -817,25 +811,6 @@ function RoomWorkspace() {
             <div ref={terminalEndRef} />
           </div>
 
-          <form onSubmit={handleSendInput} className="flex gap-2">
-            <input
-              type="text"
-              value={terminalInput}
-              onChange={(e) => setTerminalInput(e.target.value)}
-              placeholder="Or type program input here and press Enter..."
-              className={`flex-1 rounded-lg border px-3 py-2 text-xs focus:outline-none ${
-                isLight
-                  ? "border-slate-300 bg-slate-50 text-slate-900 placeholder-slate-400 focus:border-blue-500"
-                  : "border-neutral-800 bg-neutral-900 text-neutral-100 placeholder-neutral-500 focus:border-blue-500"
-              }`}
-            />
-            <button
-              type="submit"
-              className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-blue-500"
-            >
-              Send
-            </button>
-          </form>
         </section>
       </div>
 

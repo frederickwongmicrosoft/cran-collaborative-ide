@@ -415,7 +415,10 @@ export default function CodeEditor({
       viewRef.current = null;
       socketRef.current = null;
     };
-  }, [roomId, username, role]);
+  // Role updates arrive over the existing socket. Recreating the Yjs document
+  // on every role assignment can re-seed the starter template and duplicate it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [roomId, username]);
 
   const handleRoleChange = (targetSocketId: string, newRole: Role) => {
     if (activeRole !== "owner" || !socketRef.current?.connected) return;

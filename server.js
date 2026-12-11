@@ -209,7 +209,9 @@ app.prepare().then(() => {
       const hasOwner = Array.from(roomMap.values()).some(
         (u) => u.role === "owner"
       );
-      const assignedRole = !hasOwner ? "owner" : "editor";
+      // The room creator is the only member who starts with edit access.
+      // Everyone else must be explicitly approved by the owner.
+      const assignedRole = !hasOwner ? "owner" : "viewer";
 
       const memberInfo = {
         socketId: socket.id,
@@ -233,7 +235,9 @@ app.prepare().then(() => {
 
     socket.on("change-role", ({ roomId, targetSocketId, newRole }) => {
       if (!roomId || !targetSocketId) return;
-      if (!["owner", "editor", "viewer"].includes(newRole)) return;
+      // Ownership is assigned by room creation/handover only. The owner can
+      // approve a member as editor or keep them read-only as viewer.
+      if (!["editor", "viewer"].includes(newRole)) return;
 
       const roomMap = rooms.get(roomId);
       if (!roomMap) return;
@@ -272,6 +276,8 @@ app.prepare().then(() => {
     socket.on("yjs-update", ({ roomId, update }) => {
       const targetRoom = roomId || currentRoomId;
       if (!targetRoom || !Array.isArray(update)) return;
+      const sender = rooms.get(targetRoom)?.get(socket.id);
+      if (sender?.role === "viewer") return;
       socket.to(targetRoom).emit("yjs-update", update);
     });
 
@@ -415,12 +421,16 @@ app.prepare().then(() => {
 
     socket.on("stop-code", (roomId) => {
       if (!roomId) return;
+      const sender = rooms.get(roomId)?.get(socket.id);
+      if (sender?.role === "viewer") return;
       killRoomProcess(roomId);
       io.to(roomId).emit("terminal-output", "\n[Process stopped]\n");
     });
 
     socket.on("terminal-input", ({ roomId, input }) => {
       if (!roomId || typeof input !== "string") return;
+      const sender = rooms.get(roomId)?.get(socket.id);
+      if (sender?.role === "viewer") return;
       const child = activeProcesses.get(roomId);
       if (child && child.stdin && !child.stdin.destroyed) {
         child.stdin.write(`${input}\n`);
