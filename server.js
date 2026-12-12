@@ -5,6 +5,7 @@ const path = require("path");
 const { spawn } = require("child_process");
 const next = require("next");
 const { Server } = require("socket.io");
+const Y = require("yjs");
 
 const dev = process.env.NODE_ENV !== "production";
 const hostname = process.env.HOSTNAME || "localhost";
@@ -15,6 +16,8 @@ const handle = app.getRequestHandler();
 
 // roomId -> Map(socketId -> { socketId, username, role })
 const rooms = new Map();
+// roomId -> authoritative Yjs document used to synchronize late joiners.
+const roomDocuments = new Map();
 // roomId -> ChildProcess
 const activeProcesses = new Map();
 // roomId -> timestamp of last run
@@ -197,6 +200,9 @@ app.prepare().then(() => {
       if (!rooms.has(roomId)) {
         rooms.set(roomId, new Map());
       }
+      if (!roomDocuments.has(roomId)) {
+        roomDocuments.set(roomId, new Y.Doc());
+      }
       const roomMap = rooms.get(roomId);
 
       const requestedName =
@@ -225,6 +231,14 @@ app.prepare().then(() => {
         role: assignedRole,
       });
       broadcastRoomMembers(io, roomId);
+
+      const currentDocument = roomDocuments.get(roomId);
+      if (currentDocument) {
+        const currentState = Y.encodeStateAsUpdate(currentDocument);
+        if (currentState.byteLength > 2) {
+          socket.emit("yjs-update", Array.from(currentState));
+        }
+      }
 
       socket.to(roomId).emit("yjs-sync-request");
 
@@ -277,7 +291,15 @@ app.prepare().then(() => {
       const targetRoom = roomId || currentRoomId;
       if (!targetRoom || !Array.isArray(update)) return;
       const sender = rooms.get(targetRoom)?.get(socket.id);
-      if (sender?.role === "viewer") return;
+      if (!sender || sender.role === "viewer") return;
+      if (!roomDocuments.has(targetRoom)) {
+        roomDocuments.set(targetRoom, new Y.Doc());
+      }
+      Y.applyUpdate(
+        roomDocuments.get(targetRoom),
+        new Uint8Array(update),
+        socket.id
+      );
       socket.to(targetRoom).emit("yjs-update", update);
     });
 
@@ -327,11 +349,19 @@ app.prepare().then(() => {
       );
 
       const sandbox = getSandboxConfig(language, tempDir, code);
+      const executionMode =
+        process.env.EXECUTION_MODE === "direct" ? "direct" : "docker";
+      const command =
+        executionMode === "direct" && language === "python"
+          ? ["python3", "-u", "main.py"]
+          : sandbox.cmd;
 
       io.to(roomId).emit("terminal-clear");
       io.to(roomId).emit(
         "terminal-output",
-        `Running ${sandbox.label} inside Docker sandbox...\n`
+        executionMode === "direct"
+          ? `Running ${sandbox.label} directly...\n`
+          : `Running ${sandbox.label} inside Docker sandbox...\n`
       );
 
       const dockerArgs = [
@@ -357,13 +387,20 @@ app.prepare().then(() => {
         ...sandbox.cmd,
       ];
 
-      const child = spawn("docker", dockerArgs, {
-        stdio: ["pipe", "pipe", "pipe"],
-      });
+      const child =
+        executionMode === "direct"
+          ? spawn(command[0], command.slice(1), {
+              cwd: tempDir,
+              stdio: ["pipe", "pipe", "pipe"],
+            })
+          : spawn("docker", dockerArgs, {
+              stdio: ["pipe", "pipe", "pipe"],
+            });
       activeProcesses.set(roomId, child);
 
       let isTimedOut = false;
       let isCleanedUp = false;
+      let failedToStart = false;
 
       const timeoutId = setTimeout(() => {
         if (activeProcesses.get(roomId) === child) {
@@ -402,7 +439,7 @@ app.prepare().then(() => {
 
       child.on("close", (exitCode) => {
         cleanup();
-        if (!isTimedOut) {
+        if (!isTimedOut && !failedToStart) {
           io.to(roomId).emit(
             "terminal-output",
             `\n[Process finished with exit code ${exitCode ?? 0}]\n`
@@ -412,13 +449,14 @@ app.prepare().then(() => {
 
       child.on("error", (err) => {
         cleanup();
+        failedToStart = true;
         const errorMessage =
-          err.code === "ENOENT"
-            ? "Docker CLI was not found. Install and start Docker Desktop, then restart the app."
+          err.code === "ENOENT" && executionMode === "docker"
+            ? "Docker CLI was not found. Use EXECUTION_MODE=direct on the Render image or install Docker locally."
             : err.message;
         io.to(roomId).emit(
           "terminal-output",
-          `\n[Docker Error: ${errorMessage}]\n`
+          `\n[Execution Error: ${errorMessage}]\n`
         );
       });
     });
@@ -453,6 +491,7 @@ app.prepare().then(() => {
 
       if (roomMap.size === 0) {
         rooms.delete(currentRoomId);
+        roomDocuments.delete(currentRoomId);
         killRoomProcess(currentRoomId);
       } else {
         if (leavingUser?.role === "owner") {

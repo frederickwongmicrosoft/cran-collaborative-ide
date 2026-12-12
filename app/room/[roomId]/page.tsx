@@ -719,7 +719,7 @@ function RoomWorkspace() {
             onChange={setCode}
             onRoleChange={setRole}
             onLanguageSync={(nextLang) =>
-              applyLanguageSelection(nextLang, false, true)
+              applyLanguageSelection(nextLang, false)
             }
             onSocketReady={handleSocketReady}
             onGetCodeReady={(fn) => {
